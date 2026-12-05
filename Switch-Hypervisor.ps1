@@ -51,8 +51,10 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:DataDir = Join-Path $env:ProgramData 'HypervisorSwitcher'
+$script:DataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'HypervisorSwitcher'
 $script:LogFile = Join-Path $script:DataDir 'HypervisorSwitcher.log'
+$script:DataDirReady = $false
+$script:DataDirError = $null
 
 # ---------------------------------------------------------------------------
 # Elevation
@@ -81,12 +83,132 @@ if (-not (Test-IsAdmin)) {
 }
 
 # ---------------------------------------------------------------------------
+# Data folder protection
+# ---------------------------------------------------------------------------
+# By default any user can create folders under C:\ProgramData. If another (non-admin) user created
+# the HypervisorSwitcher folder first, they would own it and could replace a BCD backup (which you
+# might later restore with bcdedit /import as admin) or turn the folder/log into a link so that this
+# elevated script writes somewhere else. So before anything is written there, the folder must:
+#   - not be a junction / symbolic link,
+#   - be owned by Administrators, SYSTEM, TrustedInstaller or the admin running this script,
+#   - have a locked ACL: only Administrators and SYSTEM, no inherited permissions,
+#   - contain only files (no sub-folders, no links) with a trusted owner.
+$script:SidAdmins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+$script:SidSystem = New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'
+$script:TrustedOwnerSids = @(
+    'S-1-5-32-544',                                                    # BUILTIN\Administrators
+    'S-1-5-18',                                                        # NT AUTHORITY\SYSTEM
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',  # NT SERVICE\TrustedInstaller
+    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value      # the (elevated) admin running this
+)
+
+function Test-IsReparsePoint {
+    param($Item)
+    return [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-OwnerSid {
+    param([string]$Path)
+    return (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+}
+
+function Resolve-SidName {
+    param([string]$Sid)
+    try { return (New-Object Security.Principal.SecurityIdentifier $Sid).Translate([Security.Principal.NTAccount]).Value }
+    catch { return $Sid }
+}
+
+function New-DataDirSecurity {
+    param([switch]$WithOwner)
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    if ($WithOwner) { $sec.SetOwner($script:SidAdmins) }
+    $sec.SetAccessRuleProtection($true, $false)   # no inherited permissions from C:\ProgramData
+    foreach ($sid in $script:SidAdmins, $script:SidSystem) {
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule(
+            $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+        $sec.AddAccessRule($rule)
+    }
+    return $sec
+}
+
+function Set-DirectorySecurity {
+    # Writes only the sections set in $Security (Set-Acl would also try to write the audit
+    # section, which needs SeSecurityPrivilege). Works on .NET Framework and .NET (PS 7).
+    param([string]$Path, [Security.AccessControl.DirectorySecurity]$Security)
+    $di = New-Object IO.DirectoryInfo $Path
+    if ($PSVersionTable.PSVersion.Major -le 5) { $di.SetAccessControl($Security) }
+    else { [IO.FileSystemAclExtensions]::SetAccessControl($di, $Security) }
+}
+
+function New-SecureDirectory {
+    # Create the folder with the locked ACL already applied, so there is no window in which
+    # other users could write into it. Falls back to create-then-lock on old .NET versions
+    # (any item planted in that short window is caught by the content check afterwards).
+    param([string]$Path)
+    $sec = New-DataDirSecurity -WithOwner
+    if ($PSVersionTable.PSVersion.Major -le 5) {
+        [IO.Directory]::CreateDirectory($Path, $sec) | Out-Null
+        return
+    }
+    $ext = 'System.IO.FileSystemAclExtensions' -as [type]
+    if ($ext -and $ext.GetMethod('Create', [type[]]@([IO.DirectoryInfo], [Security.AccessControl.DirectorySecurity]))) {
+        $ext::Create((New-Object IO.DirectoryInfo $Path), $sec)
+    } else {
+        New-Item -ItemType Directory -Path $Path | Out-Null
+        Set-DirectorySecurity $Path $sec
+    }
+}
+
+function Assert-TrustedItem {
+    param([string]$Path, [string]$What)
+    $item = Get-Item -LiteralPath $Path -Force
+    if (Test-IsReparsePoint $item) {
+        throw "$What '$Path' is a junction or symbolic link. It may have been planted to redirect this script's writes. Check it, delete it, and run the script again."
+    }
+    $owner = Get-OwnerSid $Path
+    if ($script:TrustedOwnerSids -notcontains $owner) {
+        throw "$What '$Path' is owned by '$(Resolve-SidName $owner)', not by an administrator. Another user may have created it to tamper with the backups. Check it, delete it, and run the script again."
+    }
+    return $item
+}
+
+function Initialize-DataDir {
+    # Verifies (and creates/locks) the backup & log folder. Throws if it cannot be trusted.
+    if ($script:DataDirReady) { return }
+    if ($script:DataDirError) { throw $script:DataDirError }
+    try {
+        $dir = $script:DataDir
+        if (Test-Path -LiteralPath $dir) {
+            $item = Assert-TrustedItem $dir 'The data folder'
+            if (-not $item.PSIsContainer) { throw "'$dir' exists but is not a folder. Check it, delete it, and run the script again." }
+            # Lock the ACL (also upgrades folders created by older versions of this script).
+            Set-DirectorySecurity $dir (New-DataDirSecurity)
+        } else {
+            New-SecureDirectory $dir
+        }
+
+        # Verify again now that nobody else can write here.
+        Assert-TrustedItem $dir 'The data folder' | Out-Null
+        foreach ($child in @(Get-ChildItem -LiteralPath $dir -Force)) {
+            if ($child.PSIsContainer -and -not (Test-IsReparsePoint $child)) {
+                throw "Unexpected sub-folder '$($child.FullName)' in the data folder. Check it, delete it, and run the script again."
+            }
+            Assert-TrustedItem $child.FullName 'The item' | Out-Null
+        }
+        $script:DataDirReady = $true
+    } catch {
+        $script:DataDirError = "Data folder check failed: $($_.Exception.Message)"
+        throw $script:DataDirError
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 function Write-Log {
     param([string]$Message)
     try {
-        if (-not (Test-Path $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }
+        if (-not $script:DataDirReady) { return }   # never write into an untrusted folder
         $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
         Add-Content -Path $script:LogFile -Value $line -Encoding UTF8
     } catch { }   # logging must never break the script
@@ -281,7 +403,7 @@ function Show-Status {
 # Switching
 # ---------------------------------------------------------------------------
 function Backup-Bcd {
-    if (-not (Test-Path $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }
+    Initialize-DataDir   # throws (and nothing is changed) if the folder cannot be trusted
     $file = Join-Path $script:DataDir ("bcd-backup-{0}.bak" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $out = & bcdedit.exe /export "$file" 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Could not back up the boot configuration: $($out -join ' ')" }
@@ -313,6 +435,7 @@ function Request-Reboot {
 
 function Switch-ToWsl {
     Write-Title 'Switching to WSL mode (hypervisor ON)'
+    Initialize-DataDir   # check the backup folder before changing anything
     $current = Get-HypervisorLaunchType
     $needReboot = $false
 
@@ -350,6 +473,7 @@ function Switch-ToWsl {
 
 function Switch-ToVirtualBox {
     Write-Title 'Switching to VirtualBox mode (hypervisor OFF)'
+    Initialize-DataDir   # check the backup folder before changing anything (or shutting down WSL)
 
     if (Test-WslInstalled) {
         Write-Info 'Shutting down WSL...'
@@ -390,7 +514,7 @@ function Switch-ToVirtualBox {
 }
 
 function Open-DataFolder {
-    if (-not (Test-Path $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }
+    Initialize-DataDir
     Write-Info "Backups and log: $script:DataDir"
     Start-Process explorer.exe -ArgumentList "`"$script:DataDir`""
 }
@@ -439,6 +563,13 @@ function Show-Menu {
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+try {
+    Initialize-DataDir
+} catch {
+    Write-Bad $_.Exception.Message
+    Write-Warn 'Logging, backups and switching are disabled until this is fixed. Status still works.'
+}
+
 try {
     switch ($Mode) {
         'Status'     { Show-Status | Out-Null }

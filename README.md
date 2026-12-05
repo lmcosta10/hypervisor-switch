@@ -46,6 +46,11 @@ Or run it from PowerShell:
 If PowerShell blocks the script (execution policy), use the `.cmd` launcher, or run
 `powershell -ExecutionPolicy Bypass -File .\Switch-Hypervisor.ps1`.
 
+### Security Recommendations
+
+- Keep the installed copy somewhere only admins can write to
+- Be sure the backup file you load is the right one
+
 ## What "Show status" checks
 
 - The boot setting (`hypervisorlaunchtype`) and whether the hypervisor is **actually** running now (they differ until you reboot).
@@ -62,6 +67,17 @@ Switching to WSL mode also offers to enable *Virtual Machine Platform* / *Window
 - Every action is logged in `%ProgramData%\HypervisorSwitcher\HypervisorSwitcher.log`.
 - Nothing is changed by `-Mode Status`.
 - The script never turns off Memory Integrity or other security features by itself; it tells you where to do it.
+
+### Backup folder protection
+
+Any user can create folders under `C:\ProgramData`. If another, non-admin user created `HypervisorSwitcher` there first, they would own it. They could then replace a BCD backup (which you might later restore as administrator), or turn the folder or the log file into a link so that this elevated script writes somewhere else. To prevent this, the script checks the folder each time it runs, before writing anything to it:
+
+- **Created locked.** A new folder is created already restricted to **Administrators** and **SYSTEM** only, with no permissions inherited from `C:\ProgramData`. Other users can't read or write it.
+- **Owner checked.** An existing folder must be owned by Administrators, SYSTEM, TrustedInstaller or the administrator running the script. Folders made by older versions of this script pass this check and get the locked permissions applied automatically.
+- **No links.** The folder, and anything inside it, must not be a junction or symbolic link.
+- **Contents checked.** The folder may only contain files with a trusted owner, and no sub-folders.
+
+If any check fails, the script shows which item is wrong. Logging, backups and switching are then disabled, so the boot configuration is never changed without a trusted backup. *Show status* still works. Check the item named in the message, delete it (or the whole `%ProgramData%\HypervisorSwitcher` folder), and run the script again.
 
 ## Troubleshooting
 
